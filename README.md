@@ -130,7 +130,7 @@ ctest --test-dir build -C Debug  # 7条：五套单测+原生后端测试(按探
 | `TP_ENABLE_SPDLOG` | `base/Log.h`用spdlog还是printf回落（默认ON；宏随包导出，两侧必须一致） |
 | `TP_INSTALL_SPDLOG` | 安装时是否随包投递`external/include/spdlog`（默认ON） |
 | `TP_INSTALL`/`TP_PACKAGE_VERSION` | 是否生成install/EXPORT规则、包版本号 |
-| `ARTIFACT_OUTPUT_DIR` | 示例/测试运行产物目录（默认`<build>/artifacts`，运行时可用同名环境变量覆盖） |
+| `ARTIFACT_OUTPUT_DIR` | 示例/测试运行产物目录（CMake缓存变量，默认`<build>/artifacts`，配置期用`-DARTIFACT_OUTPUT_DIR=...`覆盖；同时注入为`ASYNC_WORKFLOW_ARTIFACT_DIR`编译期常量） |
 
 平台能力（源码零平台宏，全由CMake探测）：
 

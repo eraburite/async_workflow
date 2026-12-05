@@ -22,13 +22,22 @@ target_link_libraries(coroio PUBLIC Tp::threadpool Threads::Threads)
 
 # 两个平台后端始终以"安全不可用"形式参与编译；只有探测成功才启用原生实现。
 # 这样探测失败时对外行为等同于默认线程池后端，且不会让构建失败。
+set(COROIO_WITH_LIBURING OFF)  # 供 config/async_workflow_devConfig.cmake.in 在消费机上重新解析 liburing
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_library(COROIO_LIBURING_LIBRARY NAMES uring)
     find_path(COROIO_LIBURING_INCLUDE_DIR NAMES liburing.h)
     if(COROIO_LIBURING_LIBRARY AND COROIO_LIBURING_INCLUDE_DIR)
         target_compile_definitions(coroio PRIVATE COROIO_HAS_IO_URING=1)
         target_include_directories(coroio PRIVATE ${COROIO_LIBURING_INCLUDE_DIR})
-        target_link_libraries(coroio PRIVATE ${COROIO_LIBURING_LIBRARY})
+        # 不写成 target_link_libraries(coroio PRIVATE ...)：静态库的 PRIVATE 依赖会以
+        # $<LINK_ONLY:…> 进导出文件，即使包了 BUILD_INTERFACE 也会在安装包里留下空的
+        # $<LINK_ONLY:>，并把 find_library 的绝对路径固化进去（换机器直接
+        # "No rule to make target '…/liburing.so'"）。改为直接追加接口项：
+        #   - 构建树：本机绝对路径，示例/测试照常链接；
+        #   - 安装树：该项为空，由 async_workflow_devConfig.cmake 在消费机上重新 find_library(uring)。
+        set_property(TARGET coroio APPEND PROPERTY INTERFACE_LINK_LIBRARIES
+            $<BUILD_INTERFACE:${COROIO_LIBURING_LIBRARY}>)
+        set(COROIO_WITH_LIBURING ON PARENT_SCOPE)
         if(TP_INSTALL)
             install(FILES platform/IoUringProvider.h DESTINATION include/coroio/platform)
         endif()

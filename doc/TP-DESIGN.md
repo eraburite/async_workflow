@@ -73,7 +73,7 @@ async_workflow_dev/
 │   └── platform/                     # 只有.cpp（平台差异由接口头屏蔽）：EventPump_*、ThreadAffinity_*
 │                                     # 详见doc/BASE-DESIGN.md；打包见doc/PACKAGING.md
 ├── examples/                         # 示例
-│   ├── threadpool_basic.cpp          # 并行累加（目标threadpool_example）
+│   ├── threadpool_basic.cpp          # 并行累加（目标threadpool_basic）
 │   ├── threadpool_visitor.cpp        # 亲和性/优先级访问者
 │   ├── threadpool_strategies.cpp     # 策略+日志回调
 │   ├── threadpool_mandelbrot.cpp     # Mandelbrot分形（迁移）
@@ -83,11 +83,10 @@ async_workflow_dev/
 ├── tests/threadpool_test.cpp         # gtest（30用例，逐条说明见doc/TESTS.md§2）
 ├── benchmarks/threadpool_bench.cpp   # google benchmark
 └── external/                         # 第三方依赖（脚本生成，gitignore）
-    ├── include/                      # (gtest/gmock/benchmark/spdlog)
+    ├── include/                      # (gtest/benchmark/spdlog；spdlog为header-only，无gmock)
     ├── lib/                          # (.lib/.a)
     ├── build_linux_deps.sh
-    ├── build_windows_deps.bat
-    └── build_spdlog.sh
+    └── build_windows_deps.bat
 ```
 
 ---
@@ -160,7 +159,7 @@ async_workflow_dev/
 
 - **监控线程**（`MonitorLoop`，`EnableMonitor=true` 时启动）：按 `CheckScalingTimeInterval` 周期采集 `ThreadPoolContext` 快照，调用扩缩容策略，执行 `ExecuteExpansion`/`ExecuteShrinkage`。
 - **扩容**：创建 `VariableThread` 处理 `eLongTime` 优先级任务（辅助长耗时队列），总量不超过 `maxThreadNum`。
-- **缩容/回收**：`ExecuteShrinkage` 从尾部标记退出；`ReclaimExpiredVariableThreads` 按存活调度次数回收空闲动态线程。
+- **缩容/回收**：`ExecuteShrinkage` 从尾部标记退出；`ReclaimVariableThreads` 按存活调度次数（`VariableThread::CanBeShutdown`，`VariableThreadLifetime` 默认 50）回收空闲动态线程。
 - **固定线程补充**：`ReclaimDeadStableThreads` 检测 `IsDead()` 的固定线程并重建（保持 `minThreadNum` 容量）。
 
 ### 3.7 统计监测
@@ -280,16 +279,22 @@ classDiagram
         -ThreadPoolConfig m_config
         -vector~StableThreadPtr~ m_stableThreads
         -list~VariableThreadPtr~ m_variableThreads
-        -shared_ptr~IDispatchStrategy~ m_dispatchStrategy
+        -shared_ptr~IDispatchStrategy~ m_dispatch
         -shared_ptr~ISchedulingStrategy~ m_primaryQueue
+        -shared_ptr~IScalingStrategy~ m_scaling
+        -ThreadSafeDeQueue~TaskPtr~ m_longQueue
         +Initialize()
-        +Finalize()
-        +DispatchTask()
+        +Finalize(mode)
+        +EnqueueTask(callable,handler,key,prio,timeout)
         +MonitorLoop()
+        +BuildContext()
+        +ExecuteExpansion()
+        +ExecuteShrinkage()
+        +ReclaimVariableThreads()
+        +ReclaimDeadStableThreads()
         +GetStatistics()
-        +RecordTaskCompleted()
-        +RecordTaskFailed()
-        +RecordTaskCancelled()
+        +OnTaskStarted()
+        +OnTaskFinished(task,execUs,waitUs)
     }
     class LivedThreadBase {
         #thread m_thread
@@ -421,9 +426,9 @@ sequenceDiagram
     participant P as std::promise
     C->>TP:SubmitJob(key,prio,timeout,f,args...)
     TP->>TP:创建 TaskProxy 并绑定 promise
-    TP->>Impl:enqueueTask(proxy,key,prio,timeout)
+    TP->>Impl:EnqueueTask(callable,handler,key,prio,timeout)
     Impl->>Impl:构造 MyTask(callable,exceptionHandler)
-    Impl->>Impl:m_totalSubmitted++（统计）
+    Impl->>Impl:m_submitted++（统计）
     Impl->>S:GetTargetIndex(key,ctx)
     S-->>Impl:目标线程索引 idx
     alt idx>=0（且在固定线程范围内）
@@ -437,7 +442,7 @@ sequenceDiagram
     MT->>MT:CAS ePending->eRunning
     MT->>TP:callable->dispatchExecute(context)
     TP->>P:set_value(result)
-    ST->>Impl:RecordTaskCompleted(execUs,waitUs)
+    ST->>Impl:OnTaskFinished(task,execUs,waitUs)（state=eCompleted→m_completed++）
     C->>C:future.get()返回结果
 ```
 
@@ -459,7 +464,7 @@ sequenceDiagram
     MT->>MT:catch(...)置状态 eFailed
     MT->>TP:exceptionHandler(eptr)->dispatchException(eptr)
     TP->>P:set_exception(eptr)
-    Impl->>Impl:RecordTaskFailed()
+    Impl->>Impl:OnTaskFinished()（state=eFailed→m_failed++）
     C->>C:future.get()抛出异常
 ```
 
@@ -472,17 +477,17 @@ sequenceDiagram
     participant SS as IScalingStrategy
     participant VT as VariableThread
     loop 每 CheckScalingTimeInterval
-        M->>Impl:GetCurrentContext()采集快照
+        M->>Impl:BuildContext()采集快照
         M->>SS:Evaluate(ctx,threshold)
         SS-->>M:eExpand/eShrink/eNone
         alt eExpand 或线程全忙
-            M->>Impl:ExecuteExpansion(ctx)
+            M->>Impl:ExecuteExpansion()
             Impl->>VT:创建 VariableThread
         else eShrink
-            M->>Impl:ExecuteShrinkage(ctx)
+            M->>Impl:ExecuteShrinkage()
             Impl->>VT:RequestStop()
         end
-        M->>Impl:ReclaimExpiredVariableThreads()
+        M->>Impl:ReclaimVariableThreads()
         M->>Impl:ReclaimDeadStableThreads()
         M->>Impl:GetStatistics()->回调 + LOGI
     end

@@ -5,4 +5,19 @@ find_dependency(Threads)
 
 include("${CMAKE_CURRENT_LIST_DIR}/async_workflow_devTargets.cmake")
 
+# io_uring 后端的 .cpp 已编进 libcoroio.a，最终链接仍需本机的 liburing。
+# 这里在消费机上重新解析，而不是把构建机的绝对路径写进导出文件——那种包换机器会直接失效
+# （CMake 报 "Imported target ... includes non-existent path" 或链接期 "No rule to make target"）。
+if(@COROIO_WITH_LIBURING@)
+    find_library(ASYNC_WORKFLOW_LIBURING_LIBRARY NAMES uring)
+    if(ASYNC_WORKFLOW_LIBURING_LIBRARY)
+        set_property(TARGET Tp::coroio APPEND PROPERTY
+            INTERFACE_LINK_LIBRARIES "${ASYNC_WORKFLOW_LIBURING_LIBRARY}")
+        unset(ASYNC_WORKFLOW_LIBURING_LIBRARY CACHE)
+    else()
+        message(STATUS "async_workflow_dev: liburing not found; link liburing yourself only if "
+                       "you use coroio::IoUringProvider (other backends need nothing extra)")
+    endif()
+endif()
+
 check_required_components(async_workflow_dev)

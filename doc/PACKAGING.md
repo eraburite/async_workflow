@@ -14,7 +14,7 @@ async_workflow_dev/                          <p>/
 │   ├── *.h  13单件头                        │   ├── base/  13+queue/4
 │   ├── queue/  4头                          │   ├── threadpool/  8+strategies/8+detail/5
 │   └── platform/  4cpp（无头）              │   ├── dagflow/  13+nodes/5+monitor/3+detail/3
-├── threadpool/                              │   ├── coroio/  8+platform/2
+├── threadpool/                              │   ├── coroio/  9+platform/1
 │   ├── *.h+*.cpp  8h+2cpp                   │   └── spdlog/（随包投递，见§4）
 │   ├── strategies/  8h+8cpp                 ├── lib/  tpbase.lib threadpool.lib dagflow.lib coroio.lib
 │   └── detail/  5h+3cpp                     └── lib/cmake/async_workflow_dev/
@@ -24,7 +24,7 @@ async_workflow_dev/                          <p>/
 │   ├── monitor/  3h+2cpp
 │   └── detail/  3h+1cpp
 ├── coroio/
-│   ├── *.h+*.cpp  8h+1cpp
+│   ├── *.h+*.cpp  9h+2cpp
 │   └── platform/  2h+2cpp
 └── config/tests/benchmarks/examples/doc/external/
 ```
@@ -101,7 +101,7 @@ target_link_libraries(app PRIVATE Tp::coroio)  # 自动带上Tp::threadpool、Tp
 
 - **`TP_ENABLE_SPDLOG`/`TP_COMPILER_MSVC`必须PUBLIC且不带`BUILD_INTERFACE`**：`base/Log.h`、`base/CompilerHints.h`是纯inline/宏头文件，库本体与消费方TU必须看到同一个宏值，否则同一inline函数出现两份内联体（spdlog版与printf版），链接期任选其一→行为漂移。开启spdlog打包时，`install(DIRECTORY external/include/spdlog…)`由`option(TP_INSTALL_SPDLOG ON)`控制，令包自洽（消费方无spdlog时也可安全回落printf）。
 
-- **绝对路径不外泄**：liburing的`find_library`结果与`external/include`只以`$<BUILD_INTERFACE:…>`暴露。若写进INTERFACE，安装到其他机器时CMake会以"Imported target includes non-existent path"直接报错终止配置。推论：三方若要自己编译`coroio/platform/IoUringProvider.cpp`，需自行`find_library(uring)`并链接；直接用装好的`Tp::coroio`（io_uring后端已在库内）则无需任何额外动作。Windows I/O Ring后端本就是运行时`GetProcAddress`探测，不静态链接，跨机安全降级。
+- **绝对路径不外泄**：liburing的`find_library`结果与`external/include`只以`$<BUILD_INTERFACE:…>`暴露。注意静态库的PRIVATE依赖会自动以`$<LINK_ONLY:…>`进导出文件——不包`BUILD_INTERFACE`，构建机的`/…/liburing.so`就被固化进包，换一台机器消费侧链接直接报`No rule to make target '/…/liburing.so'`（本工程实测过这个坑）。所以安装树里改由`async_workflow_devConfig.cmake`在**消费机上**重新`find_library(uring)`并`APPEND`到`Tp::coroio`的`INTERFACE_LINK_LIBRARIES`；本机找不到时只打一条STATUS提示，不走io_uring的用法完全不受影响。推论：直接用装好的`Tp::coroio`通常无需任何额外动作（io_uring后端已在库内，链接依赖在Configure期自动解析）；三方若要自己编译`coroio/platform/IoUringProvider.cpp`，则需自行`find_library(uring)`并链接。Windows I/O Ring后端本就是运行时`GetProcAddress`探测，不静态链接，跨机安全降级。
 
 ## 5. 验证方式（本机已跑通）
 

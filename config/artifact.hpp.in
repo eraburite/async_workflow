@@ -1,4 +1,4 @@
 #pragma once
 
-// 构建期注入的运行产物目录；运行时同名环境变量可覆盖。
+// 构建期注入的运行产物目录（CMake 缓存变量 ARTIFACT_OUTPUT_DIR）；编译期常量，无运行时覆盖。
 #define ASYNC_WORKFLOW_ARTIFACT_DIR "@ARTIFACT_OUTPUT_DIR@"

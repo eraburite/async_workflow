@@ -192,7 +192,7 @@ classDiagram
 
 1. **协程lambda闭包生命周期**（跨平台，Linux/ASan暴露）：`[&]{...}()`立即调用的闭包临时量提前析构，协程在反应堆线程恢复时访问悬垂`this`。→测试/示例改为**具名闭包**并存活至完成；`CoroTask.h`增加生命周期铁律注释。
 2. **eLongTime作业搁浅**（threadpool既有bug，被本场景高并发暴露）：辅助队列任务在动态线程被监控回收/缩容时，若无存活动态线程则无人消费（固定线程只读primary）。→两处修复：
-   - threadpool：`secondary队列非空时不回收/缩容动态线程`（`ReclaimExpiredVariableThreads`、`ExecuteShrinkage`增加`m_longtimeQueue.empty()`守卫）；
+   - threadpool：动态线程优先消费辅助队列（`VariableThread::Loop` 先 `GetSecondaryQueueTask` 再 `GetPrimaryQueueTask`）；缩容策略仅在 `activeThreads==0 && backlog==0` 时返回 `eShrink`（`DefaultScalingStrategy`）；回收按存活调度次数判定（`ReclaimVariableThreads` + `VariableThread::CanBeShutdown`，`VariableThreadLifetime` 默认 50）；
    - coroio：`ThreadPoolProvider`默认改投`eNormal`（专用IO池由固定线程消费，最稳），`eLongTime` 未暴露给 coroio。→修复前压力测试40次约40%挂起；修复后40/40通过。
 
 ## 8.已知约束
@@ -207,7 +207,7 @@ classDiagram
 ```bash
 cmake -S . -B build   # C++20（根CMakeLists已设CMAKE_CXX_STANDARD 20）
 cmake --build build --target tpbase coroio coroio_tests coroio_demo coroio_iouring_demo
-./build/tests/<cfg>/coroio_tests
+./build/artifacts/coroio_tests     # 产物统一落在 ARTIFACT_OUTPUT_DIR（默认 <build>/artifacts）
 ```
 
 - Windows：`base/platform/EventPump_win32.cpp`（由base的CMake选择）；SDK提供`<ioringapi.h>`时编译`IoRingProvider`+构建`coroio_ioring_tests`/`coroio_ioring_demo`。I/O Ring是Win11+特性，Windows10上 API set 符号探测失败→测试GTEST_SKIP、demo自动回退线程池，程序不会加载失败（全程不静态链接api-ms-win-core-ioring）。探测成功后`submitWrite`走原生写链路，`nativeAsync()`反映完整初始化结果。
