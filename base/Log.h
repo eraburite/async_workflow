@@ -107,7 +107,13 @@ inline void Log(LogLevel level, const char* tag, const char* file, int line, con
         return;
     }
     char message[2048];
-    int  written = std::snprintf(message, sizeof(message), fmt, args...);
+    int  written = 0;
+    if constexpr (sizeof...(Args) == 0) {
+        // 无格式参数时 fmt 只当纯文本使用；显式 "%s" 规避 GCC 的 -Wformat-security。
+        written = std::snprintf(message, sizeof(message), "%s", fmt);
+    } else {
+        written = std::snprintf(message, sizeof(message), fmt, args...);
+    }
     if (written < 0) {
         message[0] = '\0';
     }

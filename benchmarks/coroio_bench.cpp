@@ -128,7 +128,7 @@ static void BM_AsyncSemaphore_Uncontended(benchmark::State& state) {
 
     for (auto _ : state) {
         auto task = semaphoreBody(&sem, &completed, 64);
-        const int value = task.get();  // 当前线程同步驱动
+        int value = task.get();  // 当前线程同步驱动
         benchmark::DoNotOptimize(value);
     }
     state.counters["completed"] =
@@ -148,14 +148,14 @@ static void BM_AsyncSemaphore_Contended(benchmark::State& state) {
     std::thread contender([&] {
         while (!stop.load(std::memory_order_relaxed)) {
             auto task = semaphoreBody(&sem, &completed, 64);
-            const int value = task.get();
+            int value = task.get();
             benchmark::DoNotOptimize(value);
         }
     });
 
     for (auto _ : state) {
         auto task = semaphoreBody(&sem, &completed, 64);
-        const int value = task.get();
+        int value = task.get();
         benchmark::DoNotOptimize(value);
     }
 
@@ -183,7 +183,7 @@ static void BM_AsyncOp_InlineComplete(benchmark::State& state) {
 
     for (auto _ : state) {
         auto task = asyncOpBody(&provider, &loop, &completed, 42);
-        const int value = task.get();  // done 在 submit 内触发，协程就地跑完
+        int value = task.get();  // done 在 submit 内触发，协程就地跑完
         benchmark::DoNotOptimize(value);
     }
 
@@ -226,7 +226,7 @@ static void BM_AsyncOp_ThreadPoolRoundTrip(benchmark::State& state) {
             state.SkipWithError("AsyncOp round-trip did not complete");
             return;
         }
-        const int value = task.get();
+        int value = task.get();
         benchmark::DoNotOptimize(value);
     }
     state.counters["completed"] =

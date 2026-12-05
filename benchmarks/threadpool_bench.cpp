@@ -92,7 +92,7 @@ static void BM_ThreadPool_SubmitBatch(benchmark::State& state) {
 
     for (auto _ : state) {
         auto futures = submitBatch(pool, jobs, nullptr);
-        const std::int64_t acc = waitAll(futures);
+        std::int64_t acc = waitAll(futures);
         benchmark::DoNotOptimize(acc);
     }
     state.SetItemsProcessed(static_cast<std::int64_t>(state.iterations()) *
@@ -131,7 +131,7 @@ static void BM_ThreadPool_PresetCompare(benchmark::State& state) {
             state.ResumeTiming();
 
             auto futures = submitBatch(pool, kJobsPerIter, nullptr);
-            const std::int64_t acc = waitAll(futures);
+            std::int64_t acc = waitAll(futures);
             benchmark::DoNotOptimize(acc);
 
             state.PauseTiming();
@@ -183,7 +183,7 @@ static void BM_ThreadPool_DispatchStrategyCompare(benchmark::State& state) {
             state.ResumeTiming();
 
             auto futures = submitBatch(pool, kJobsPerIter, routingKeys.data());
-            const std::int64_t acc = waitAll(futures);
+            std::int64_t acc = waitAll(futures);
             benchmark::DoNotOptimize(acc);
 
             state.PauseTiming();
@@ -217,7 +217,7 @@ static void BM_ThreadPool_SchedulingStrategyCompare(benchmark::State& state) {
             state.ResumeTiming();
 
             auto futures = submitBatch(pool, kJobsPerIter, nullptr);
-            const std::int64_t acc = waitAll(futures);
+            std::int64_t acc = waitAll(futures);
             benchmark::DoNotOptimize(acc);
 
             state.PauseTiming();

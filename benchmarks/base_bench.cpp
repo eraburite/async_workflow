@@ -49,7 +49,7 @@ static void BM_ThreadSafeDeQueue_SpscHandoff(benchmark::State& state) {
 
     for (auto _ : state) {
         // 正常路径生产者始终存活，超时参数只用于收尾阶段的防御。
-        const auto value = harness.queue.pop(1000);
+        auto value = harness.queue.pop(1000);
         if (value) {
             benchmark::DoNotOptimize(*value);
         }
