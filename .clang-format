@@ -1,0 +1,38 @@
+# async_workflow_dev 代码风格基线：clang-format 18（WSL）。
+# 刻意偏离 LLVM 默认的三处及理由：
+#   1) IndentWidth 4（LLVM 默认 2）—— 项目约定 4 空格缩进，与既有源码及 README 代码约定一致。
+#   2) ColumnLimit 120（LLVM 默认 80）—— 设计文档表格/长模板签名较多，80 列会把声明切成碎片；120 是可读性与密度的折中。
+#   3) BreakBeforeBraces Custom（LLVM 默认 Attach）—— 保留 Attach 的左大括号同行风格，同时让空函数/空类型的大括号独占一行，
+#      避免"{}"挤在声明尾部造成的视觉误读；BraceWrapping 下方逐项固定该行为。
+---
+BasedOnStyle: LLVM
+Language: Cpp
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ColumnLimit: 120
+BreakBeforeBraces: Custom
+BraceWrapping:
+  AfterClass: false
+  AfterControlStatement: false
+  AfterEnum: false
+  AfterFunction: false
+  AfterNamespace: false
+  AfterStruct: false
+  AfterUnion: false
+  AfterExternBlock: false
+  BeforeCatch: false
+  BeforeElse: false
+  IndentBraces: false
+  SplitEmptyFunction: true
+  SplitEmptyRecord: true
+  SplitEmptyNamespace: true
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: false
+AllowShortLoopsOnASingleLine: false
+AllowShortCaseLabelsOnASingleLine: false
+PointerAlignment: Left
+ReferenceAlignment: Left
+SortIncludes: false
+SpaceBeforeParens: ControlStatements
+Cpp11BracedListStyle: true

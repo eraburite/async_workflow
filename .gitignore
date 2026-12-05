@@ -1,0 +1,49 @@
+# 构建目录（含 build_linux、install_check、consumer_check 等临时验证工程）
+build*/
+out/
+cmake-build-*/
+CMakeUserPresets.json
+compile_commands.json
+Testing/
+.cache/
+
+# 第三方依赖由 external/ 下脚本生成，不提交二进制与解压源码
+external/src/*
+external/include/*
+external/lib/*
+!external/src/.gitkeep
+!external/include/.gitkeep
+!external/lib/.gitkeep
+external/*.tar.gz
+external/*.zip
+
+# 编译中间产物与二进制（即使误落在源码树也不入库）
+*.obj
+*.o
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.idb
+*.exp
+*.tlog
+*.log
+*.tmp
+
+# 编辑器 / 系统 / 工具噪声
+.vscode/
+.idea/
+.workbuddy/
+*.user
+*.suo
+*.swp
+*~
+Thumbs.db
+desktop.ini
+.DS_Store
+__pycache__/
+*.pyc
