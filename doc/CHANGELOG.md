@@ -2,11 +2,26 @@
 
 > 项目：async_workflow · 日期：2026-12-07 · 范围：除 `external/` 外的全部变更
 >
-> 本文只记录“改了什么、为什么改、怎么验证”。原有设计文档（`TP/DF/CI/BASE-DESIGN.md`、`PACKAGING.md`、`TESTS.md`）的修补内容保持原样，不在此重复展开；每项末尾列出对应的文档改动位置。
+> 对应提交：`ba5b1b6`（并发缺陷修复与维测）、`d16a8c4`（速览版变更说明，已合并入本文）。
+>
+> 本文是本项目唯一的变更记录文档，按“改了什么、为什么改、怎么验证”组织：§0 为速览与文件清单，§1–§6 逐项分析，§7–§10 为验证与落地记录。原速览版 `doc/CHANGE-SUMMARY.md` 的分类概览与压测矩阵已并入 §0 与 §10.2，该文件已删除。原有设计文档（`TP/DF/CI/BASE-DESIGN.md`、`PACKAGING.md`、`TESTS.md`）的修补内容保持原样，不在此重复展开；每项末尾列出对应的文档改动位置。
 
 ---
 
 ## 0. 变更总览
+
+### 0.1 分类速览
+
+| 类别 | 涉及模块 | 摘要 |
+| --- | --- | --- |
+| 并发缺陷修复 | coroio / base | 协程帧跨线程释放的 use-after-free、事件泵启动竞态与 data race |
+| 线程池修复 | threadpool | 关停挂起、动态线程僵尸、队列消费顺序 |
+| 维测设施 | threadpool | worker 状态快照、活动探针、停滞巡检、公开诊断 API |
+| 测试补强 | tests | 新增 8 例回归、修正 5 处统计时序断言 |
+| 示例 | examples | 新增 shard 分片调度示例 |
+| 文档 | doc / README | 同步设计书、测试清单与变更记录 |
+
+### 0.2 文件清单
 
 | 文件 | 类型 | 摘要 |
 | --- | --- | --- |
@@ -220,15 +235,19 @@ ThinkSanitizer（Linux，全部套件）在 `coroio_tests`（11 处）与 `coroi
 
 ### 10.2 随机压测与竞态排查
 
-按记录 §7 口径执行，**未发现新的偶发竞态**：
+按记录 §7 口径执行，**未发现新的偶发竞态**。第二次全量压力回归共 6 阶段 589 步，全部通过：
 
 | 验证项 | 结果 |
 | --- | --- |
-| CTest（Windows/MSVC Debug） | 7/7 通过 |
-| 6 套 gtest 随机种子 `--gtest_shuffle` ×15 | 0 失败 |
-| 4 实例并发（threadpool/coroio/dagflow/integration）×12 轮 | 0 失败 |
-| 4 套 benchmark + 20 示例 ×10 轮 | 0 失败 |
-| MSVC ASan（tests-only） | 6/6 通过；帧生命周期/事件泵并发用例各 ×20 轮，0 ASan 报告 |
+| CTest 全套（Windows/MSVC Debug） | 7/7 通过 |
+| 6 套 gtest 随机种子 `--gtest_shuffle` ×15 | 90 轮，0 失败 |
+| 重点竞态用例 ×40（帧生命周期、事件泵并发、动态伸缩、WaitTimeout、统计落账、shard 归属） | 200 轮，0 失败 |
+| 4 实例并发（threadpool/coroio/dagflow/integration）×12 轮 | 12 轮，0 失败 |
+| 4 套 benchmark + 20 示例 ×10 轮 | 240 轮，0 失败 |
+| MSVC ASan（tests-only）6 套 + 帧生命周期/事件泵用例 ×20 | 46 轮，0 报告 |
 | 安装 + 工程外 `find_package(async_workflow_dev)` | `consumer smoke: PASS` |
+| 合计 | 589/589 通过 |
 
-ASan 构建踩坑（已写入 `doc/CI-DESIGN.md §7.1`）：Git Bash 下 `/fsanitize=address` 被误当路径转换，需 `MSYS2_ARG_CONV_EXCL='*'`；链接阶段需把 Windows SDK `bin/<ver>/x64`（含 `rc.exe`）加入 PATH；MSVC ASan 与预编译 benchmark 库 ABI 冲突，须 `-DBUILD_BENCHMARKS=OFF`。
+**ASan 运行踩坑**（已写入 `doc/CI-DESIGN.md §7.1`）：
+- 构建期：Git Bash 下 `/fsanitize=address` 被误当路径转换，需 `MSYS2_ARG_CONV_EXCL='*'`；链接阶段需把 Windows SDK `bin/<ver>/x64`（含 `rc.exe`）加入 PATH；MSVC ASan 与预编译 benchmark 库 ABI 冲突，须 `-DBUILD_BENCHMARKS=OFF`。
+- 运行期：执行 ASan 测试前须把 MSVC 工具目录（如 `VC/Tools/MSVC/<ver>/bin/Hostx64/x64`）加入 PATH，否则运行时 DLL `clang_rt.asan_dynamic-x86_64.dll` 缺失导致启动失败（`rc=127`，非测试失败）。
