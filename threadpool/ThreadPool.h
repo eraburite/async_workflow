@@ -6,14 +6,17 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <ostream>
 #include <string>
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "threadpool/ITaskForwardProxy.h"
 #include "threadpool/IThreadVisitor.h"
 #include "threadpool/ThreadPoolConfig.h"
+#include "threadpool/WorkerSnapshot.h"
 #include "threadpool/detail/MyTask.h"
 
 namespace threadpool_detail {
@@ -98,6 +101,11 @@ public:
     void ForeachThread(IThreadVisitor& visitor);
     ThreadPoolStatistics GetStatistics() const;
     void SetStatisticsCallback(std::function<void(const ThreadPoolStatistics&)> callback);
+
+    // 维测：worker 状态快照（含监控线程，若启用）。见 CHANGELOG §5。
+    std::vector<WorkerSnapshot> ThreadStates() const;
+    void DumpThreadStates(std::ostream& os) const;
+    void LogThreadStates(const char* reason = nullptr) const;
 
     static bool IsCurrentTaskCancelled() { return tpdetail::MyTask::IsCurrentTaskCancelled(); }
     static bool CancelCurrentTask() { return tpdetail::MyTask::CancelCurrentTask(); }

@@ -12,13 +12,16 @@
 #include <future>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "base/Log.h"
 #include "threadpool/ThreadPool.h"
 #include "threadpool/ThreadPoolConfig.h"
+#include "threadpool/WorkerSnapshot.h"
 #include "threadpool/detail/MyTask.h"
 #include "threadpool/strategies/DefaultSchedulingStrategy.h"
 #include "threadpool/strategies/HashStripingStrategy.h"
@@ -239,6 +242,11 @@ TEST(ThreadPoolTest, StressManyTasks) {
     for (int i = 0; i < count; ++i) {
         EXPECT_EQ(1, hits[static_cast<std::size_t>(i)]);
     }
+    // 统计在 Execute()（置 future）之后由 OnTaskFinished 累加，future 就绪
+    // 不保证最后一笔已落账；轮询到落账再断言（CHANGELOG §4）。
+    EXPECT_TRUE(WaitUntil([&pool, count] {
+        return pool.GetStatistics().completed == static_cast<std::size_t>(count);
+    }, std::chrono::seconds(2)));
     EXPECT_EQ(static_cast<std::size_t>(count), pool.GetStatistics().completed);
 }
 
@@ -552,6 +560,11 @@ TEST(StatisticsTest, CountsSubmittedCompletedFailed) {
         }
     }
 
+    // future 就绪后最后一笔统计可能尚未落账，轮询到 completed+failed 达标。
+    EXPECT_TRUE(WaitUntil([&pool, total] {
+        const ThreadPoolStatistics s = pool.GetStatistics();
+        return s.completed + s.failed == static_cast<std::size_t>(total);
+    }, std::chrono::seconds(2)));
     const ThreadPoolStatistics stats = pool.GetStatistics();
     EXPECT_EQ(static_cast<std::size_t>(total), stats.totalSubmitted);
     EXPECT_EQ(static_cast<std::size_t>(successful), stats.totalCompleted);
@@ -565,6 +578,8 @@ TEST(StatisticsTest, CountsCancelledTask) {
     ASSERT_EQ(std::future_status::ready, future.wait_for(std::chrono::seconds(2)));
     EXPECT_THROW(future.get(), TaskCancelledException);
 
+    EXPECT_TRUE(WaitUntil([&pool] { return pool.GetStatistics().cancelled == 1u; },
+                          std::chrono::seconds(2)));
     const ThreadPoolStatistics stats = pool.GetStatistics();
     EXPECT_EQ(1u, stats.cancelled);
     EXPECT_EQ(0u, stats.completed);
@@ -582,6 +597,8 @@ TEST(StatisticsTest, TracksExecutionAndWaitTime) {
     ASSERT_EQ(std::future_status::ready, head.wait_for(std::chrono::seconds(2)));
     EXPECT_NO_THROW(head.get());
 
+    EXPECT_TRUE(WaitUntil([&pool] { return pool.GetStatistics().completed == 2u; },
+                          std::chrono::seconds(2)));
     const ThreadPoolStatistics stats = pool.GetStatistics();
     EXPECT_EQ(2u, stats.completed);
     EXPECT_GT(stats.total_exec_us, 0u);
@@ -611,4 +628,159 @@ TEST(StatisticsTest, StatisticsCallbackInvoked) {
     EXPECT_TRUE(WaitUntil([&calls] { return calls.load(std::memory_order_relaxed) > 0; },
                           std::chrono::seconds(3)));
     EXPECT_GT(calls.load(std::memory_order_relaxed), 0);
+}
+
+// ---------------------------------------------------------------------------
+// 动态伸缩 / 维测（CHANGELOG §2.2 / §5）
+// ---------------------------------------------------------------------------
+
+TEST(ThreadPoolTest, DynamicThreadsExpandAndReclaim) {
+    // 回归 CHANGELOG §2.2：缩容后 VariableThread 退出置 eStopped，
+    // CanBeShutdown 必须纳入 IsDead()，否则线程数虚高、阻止后续缩容。
+    ThreadPoolConfig cfg;
+    cfg.MinThreadCount(1).MaxThreadCount(4).EnableMonitor(true)
+        .CheckScalingTimeInterval(std::chrono::milliseconds(5))
+        .VariableThreadLifetime(2);
+    ThreadPool pool(cfg);
+
+    // 占住唯一 worker 并制造积压，触发扩容。
+    std::atomic<bool> occupying{false};
+    auto hold = SubmitOccupyingTask(pool, occupying, std::chrono::milliseconds(150));
+    ASSERT_TRUE(WaitUntil([&occupying] { return occupying.load(std::memory_order_acquire); },
+                          std::chrono::seconds(2)));
+    std::atomic<int> backlogCounter{0};
+    auto backlog = SubmitIncrementTasks(pool, 400, backlogCounter);
+    // 等待至少扩容出一条动态线程（快照包含 variable 线程）。
+    EXPECT_TRUE(WaitUntil([&pool] {
+        std::size_t variables = 0;
+        for (const auto& s : pool.ThreadStates()) {
+            if (s.name.rfind("tp-variable-", 0) == 0) ++variables;
+        }
+        return variables > 0;
+    }, std::chrono::seconds(3)));
+
+    ASSERT_TRUE(WaitUntil([&hold] {
+        return hold.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+    }, std::chrono::seconds(3)));
+    EXPECT_NO_THROW(hold.get());
+    for (auto& f : backlog) {
+        ASSERT_EQ(std::future_status::ready, f.wait_for(std::chrono::seconds(3)));
+        EXPECT_NO_THROW(f.get());
+    }
+
+    // 空闲后动态线程应被回收（eStopped 被判定并移除）。
+    EXPECT_TRUE(WaitUntil([&pool] {
+        std::size_t variables = 0;
+        for (const auto& s : pool.ThreadStates()) {
+            if (s.name.rfind("tp-variable-", 0) == 0) ++variables;
+        }
+        return variables == 0;
+    }, std::chrono::seconds(5)));
+}
+
+TEST(ThreadPoolConfigTest, WaitTimeoutValuesKeepPoolResponsive) {
+    // 回归 CHANGELOG §6：负值夹取为 1ms；0/1/250ms 三种取值下池仍及时消费积压。
+    for (int ms : {-5, 0, 1, 250}) {
+        ThreadPoolConfig cfg;
+        cfg.MinThreadCount(2).MaxThreadCount(2).EnableMonitor(false)
+            .WaitTimeout(std::chrono::milliseconds(ms));
+        const auto effective = cfg.WaitTimeout();
+        EXPECT_GE(effective.count(), 0);
+        if (ms < 0) {
+            EXPECT_EQ(1, effective.count());  // 负值夹取为 1ms
+        }
+
+        ThreadPool pool(cfg);
+        std::atomic<int> counter{0};
+        auto futures = SubmitIncrementTasks(pool, 50, counter);
+        for (auto& f : futures) {
+            ASSERT_EQ(std::future_status::ready, f.wait_for(std::chrono::seconds(3)));
+            EXPECT_NO_THROW(f.get());
+        }
+        EXPECT_EQ(50, counter.load());
+    }
+}
+
+TEST(ThreadPoolTest, ThreadStatesExposeWorkerActivity) {
+    // 阻塞任务在快照中 activity=execute，DumpThreadStates 输出同源。
+    ThreadPool pool(FixedPoolConfig(2));
+    std::atomic<bool> started{false};
+    std::atomic<bool> release{false};
+    auto hold = pool.SubmitJob([&] {
+        started.store(true, std::memory_order_release);
+        while (!release.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+    ASSERT_TRUE(WaitUntil([&started] { return started.load(std::memory_order_acquire); },
+                          std::chrono::seconds(2)));
+
+    auto states = pool.ThreadStates();
+    ASSERT_EQ(2u, states.size());
+    std::size_t executing = 0;
+    for (const auto& s : states) {
+        if (s.activity == WorkerActivity::eExecute) ++executing;
+    }
+    EXPECT_GE(executing, 1u);
+
+    std::ostringstream os;
+    pool.DumpThreadStates(os);
+    const std::string dump = os.str();
+    EXPECT_NE(std::string::npos, dump.find("tp-stable-"));
+    EXPECT_NE(std::string::npos, dump.find("activity="));
+
+    release.store(true, std::memory_order_release);
+    ASSERT_EQ(std::future_status::ready, hold.wait_for(std::chrono::seconds(2)));
+    EXPECT_NO_THROW(hold.get());
+}
+
+TEST(ThreadPoolTest, ThreadStatesIncludeMonitorThread) {
+    ThreadPoolConfig cfg;
+    cfg.MinThreadCount(1).MaxThreadCount(1).EnableMonitor(true)
+        .CheckScalingTimeInterval(std::chrono::milliseconds(10));
+    ThreadPool pool(cfg);
+
+    EXPECT_TRUE(WaitUntil([&pool] {
+        for (const auto& s : pool.ThreadStates()) {
+            if (s.name == "tp-monitor") return true;
+        }
+        return false;
+    }, std::chrono::seconds(2)));
+    for (const auto& s : pool.ThreadStates()) {
+        if (s.name == "tp-monitor") {
+            EXPECT_EQ("running", s.status);
+        }
+    }
+}
+
+TEST(ThreadPoolTest, LogThreadStatesEmitsWarnings) {
+    // 用 SetSink 捕获 WARN 行：头部 + 每线程一行。
+    std::mutex mtx;
+    std::vector<std::string> lines;
+    const auto previousLevel = tplog::GetLevel();
+    tplog::SetLevel(tplog::LogLevel::eWarn);
+    tplog::SetSink([&](tplog::LogLevel level, const std::string& message) {
+        if (level == tplog::LogLevel::eWarn) {
+            std::lock_guard<std::mutex> lock(mtx);
+            lines.push_back(message);
+        }
+    });
+
+    {
+        ThreadPool pool(FixedPoolConfig(2));
+        pool.LogThreadStates("diagnostic");
+    }
+
+    tplog::SetSink({});
+    tplog::SetLevel(previousLevel);
+
+    std::lock_guard<std::mutex> lock(mtx);
+    ASSERT_GE(lines.size(), 3u);  // 1 头部 + 2 worker
+    EXPECT_NE(std::string::npos, lines[0].find("thread states"));
+    EXPECT_NE(std::string::npos, lines[0].find("diagnostic"));
+    std::size_t workerLines = 0;
+    for (const auto& line : lines) {
+        if (line.find("tp-stable-") != std::string::npos) ++workerLines;
+    }
+    EXPECT_EQ(2u, workerLines);
 }

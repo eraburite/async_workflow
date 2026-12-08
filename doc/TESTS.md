@@ -1,21 +1,21 @@
 ﻿# 测试用例说明
 
-> 119个gtest用例，分布在7个文件；本文按"这个用例为什么存在、断言什么、失败意味着什么"逐条说明。
+> 127个gtest用例，分布在7个文件；本文按"这个用例为什么存在、断言什么、失败意味着什么"逐条说明。
 > 覆盖对象与设计章节的对应关系见各节开头；运行方式见§7，已知缺口见§8。
 
 | 文件 | 用例数 | 覆盖对象 | 前置条件 |
 | --- | --- | --- | --- |
-| `tests/base_test.cpp` | 26 | base层基础设施（同步原语、容器、事件泵、小工具） | 无 |
-| `tests/threadpool_test.cpp` | 30 | threadpool（提交、退出模式、三类策略、统计、访问者） | 无 |
+| `tests/base_test.cpp` | 27 | base层基础设施（同步原语、容器、事件泵、小工具） | 无 |
+| `tests/threadpool_test.cpp` | 35 | threadpool（提交、退出模式、三类策略、统计、访问者、动态伸缩、维测） | 无 |
 | `tests/dagflow_test.cpp` | 34 | dagflow（DAG语义、组构件、超时、运行控制、监控可视化） | 无 |
-| `tests/coroio_test.cpp` | 16 | coroio协程层（后端无关，走线程池回落） | 无 |
+| `tests/coroio_test.cpp` | 18 | coroio协程层（后端无关，走线程池回落） | 无 |
 | `tests/coroio_shard_test.cpp` | 3 | `EventLoopGroup`分片调度与恢复归属 | 无 |
 | `tests/coroio_iouring_test.cpp` | 5 | Linux io_uring原生后端 | Linux 始终构建；运行时不支持则整组 SKIP |
 | `tests/coroio_ioring_test.cpp` | 5 | Windows I/O Ring原生后端 | SDK有`<ioringapi.h>`；运行时不支持则整组SKIP |
 
 ---
 
-## 1. base（`tests/base_test.cpp`，26例）
+## 1. base（`tests/base_test.cpp`，27例）
 
 覆盖[BASE-DESIGN.md](BASE-DESIGN.md)§3的每一类基础设施。判据是"base的东西必须自证"——此前这些通用件挂在`DagFlowToolsTest`名下，组件搬进base后测试归属也一起搬了。
 
@@ -62,6 +62,7 @@
 | `OpenWakeWaitRoundtrip` | 完整生命周期：`open()`成功→无人唤醒时`wait()`超时返回false→`wake()`后`wait()`返回true→`close()`安全。 |
 | `CrossThreadWake` | 另一个线程`wake()`能叫醒本线程的`wait()`（跨线程可见性；epoll+eventfd与Win32 auto-reset Event都要满足）。 |
 | `MultipleWakesMayCoalesce` | 连续3次`wake()`允许被一次`wait()`合并消费——这是**契约**而非bug：EventLoop因此必须在醒来后drain整个就绪队列，而不是假设"一次wake对应一次恢复"。 |
+| `ConcurrentWakeDuringOpenIsSafe` | 回归事件泵"先发布、后初始化"竞态：并发`wake()`与`open()`/`close()`竞争200轮不崩溃、不死锁；`open()`之后的`wake()`仍可靠送达。对应[CI-DESIGN.md](CI-DESIGN.md)§7缺陷条目。 |
 
 ### ContainerTest/AlgorithmTest/RandomTest/TimeTest
 
@@ -79,9 +80,9 @@
 
 ---
 
-## 2. threadpool（`tests/threadpool_test.cpp`，30例）
+## 2. threadpool（`tests/threadpool_test.cpp`，35例）
 
-覆盖[TP-DESIGN.md](TP-DESIGN.md)的提交、退出模式、三类策略、统计与访问者。
+覆盖[TP-DESIGN.md](TP-DESIGN.md)的提交、退出模式、三类策略、统计、访问者、动态伸缩与维测。
 
 ### ThreadPoolConfigTest
 
@@ -92,6 +93,7 @@
 | `CpuBoundPresetMonitorsOff` | CPU密集型预设**关闭**监控与动态扩容：计算池不该被伸缩线程打扰。 |
 | `IoBoundPresetMonitorsOnAndScales` | IO密集型预设`Max>Min`且开启监控：阻塞IO需要动态线程顶上去。 |
 | `SingleThreadedPreset` | 单线程预设min=max=1、监控关——用于确定性重放与串行化调试。 |
+| `WaitTimeoutValuesKeepPoolResponsive` | 队列等待超时取负值夹取为1ms；0/1/250ms三种取值下池仍及时消费积压。对应[TP-DESIGN.md](TP-DESIGN.md)§3.6。 |
 
 ### ThreadPoolTest（提交与生命周期）
 
@@ -111,6 +113,10 @@
 | `StopAcceptingWaitsRunningDiscardsQueue` | `eStopAccepting`：等运行中的做完、丢弃队列里的（两种退出模式的中间档）。 |
 | `ForeachThreadVisitsAllStable` | 访问者恰好访问每个固定线程一次，且`NativeHandle`互不相同（证明拿到的是不同worker，而非同一线程重复回调）——亲和性定制的正确性前提。 |
 | `CpuBoundPresetRuns` | 用CPU预设真正跑起来并取回结果（防止预设只在配置层自洽、起不来线程）。 |
+| `DynamicThreadsExpandAndReclaim` | 回归动态线程僵尸：制造积压触发扩容，空闲后动态线程应被回收（`CanBeShutdown`纳入`eStopped`）。对应[TP-DESIGN.md](TP-DESIGN.md)§3.6。 |
+| `ThreadStatesExposeWorkerActivity` | 阻塞中任务在快照里`activity=execute`，`DumpThreadStates()`输出与快照同源。 |
+| `ThreadStatesIncludeMonitorThread` | 开启监控时快照包含`tp-monitor`且状态为running。 |
+| `LogThreadStatesEmitsWarnings` | `LogThreadStates("reason")`经日志sink捕获到WARN行：1条头部+每worker一条。 |
 
 ### DispatchStrategyTest
 
@@ -202,7 +208,7 @@
 
 ---
 
-## 4. coroio（`tests/coroio_test.cpp`，16例）
+## 4. coroio（`tests/coroio_test.cpp`，18例）
 
 全部**后端无关**：走`ThreadPoolProvider`回落路径，因此任何平台都应绿。
 
@@ -229,6 +235,7 @@
 | --- | --- |
 | `ImmediateAcquireWhenAvailable` | 有配额时`await_ready`快路径直接通过，不挂起。 |
 | `BlocksUntilRelease` | 无配额时挂起、`release()`后按FIFO唤醒，且**配额是转移的**（第二个等待者拿到释放的许可，计数不回滚）。 |
+| `CrossThreadResumeFrameLifetime` | 回归协程帧UAF：两线程共享信号量各2万次 acquire/release，恢复线程写返回槽期间 owner 不得销毁帧。对应[CI-DESIGN.md](CI-DESIGN.md)§4.3。 |
 
 ### AsyncOpTest
 
@@ -248,6 +255,7 @@
 | `ThreadPoolProviderNativeAsync` | 线程池后端`nativeAsync()`必须为false（上层据此判断是否内核级异步）。 |
 | `EventLoopResumedCount` | 监控计数器`resumedCount()`可查询（与日志同源的可观测口径）。 |
 | `SemaphoreAttachLoop` | 去全局化设计：信号量可先构造后`attachLoop()`，唤醒统一走反应堆线程。 |
+| `ThreadPoolProviderSubmitWriteDirect` | 直接走`IAsyncProvider::submitWrite`（future接口）不经`AsyncWrite`：成功返回字节数且回读一致，目录不存在经future抛异常。 |
 
 ---
 
@@ -309,13 +317,15 @@ ctest --test-dir build -C Debug # 全部测试目标（含集成示例；Windows
 
 并发类用例（自旋锁、限流峰值、超时、后端压力）历史上出现过偶发挂起，因此**结构性改动后至少跑`--gtest_repeat=40`**；基线数据：base ×40、coroio ×40、threadpool ×20、dagflow ×10、io_uring ×30均为0失败。
 
+随机压测（CHANGELOG §7口径）：6套gtest各用随机种子`--gtest_shuffle`×15；4实例并发（threadpool/coroio/dagflow/integration）×12轮；4套benchmark与20个示例×10轮；MSVC ASan（tests-only，examples/benchmark关闭）下6套件全绿，帧生命周期与事件泵并发用例各×20轮无ASan报告。以上均无偶发竞态/内存错误。
+
 ---
 
 ## 8. 已知未覆盖的部分
 
 诚实列出，避免"全绿"被误读成"全部验证过"：
 
-- **`VariableThread`动态伸缩的实际发生**：只断言了预设的`EnableMonitor`/`Max>Min`（`IoBoundPresetMonitorsOnAndScales`），没有用例验证"高压下真的扩容、空闲后真的回收"。这里曾经是bug高发区（辅助队列任务在缩容时被搁浅）。
+- **`VariableThread`动态伸缩的实际发生**：已由`DynamicThreadsExpandAndReclaim`覆盖——制造积压触发扩容、空闲后验证动态线程归零（`CanBeShutdown`纳入`eStopped`的回归）。仍未验证"扩容瞬间被取消/缩容"这类交错时序。
 - **工作窃取的跨线程路径**：`try_pop_back`有单元级用例（§1 QueueTest），但"空闲线程从邻居队尾偷到任务"这条端到端路径没有专项断言；`IThreadPoolMediator::GetThreadPeerCount`同样只被间接经过。
 - **dagflow的`setup()/teardown()`级联**：`GroupRunsChildrenAsSubDag`断言了执行顺序，但组对子任务的setup/teardown级联调用没有直接计数断言（源码中`teardown`未被任何用例提及）。
 - **shard 分片的极端争用**：`coroio_shard_test`已验证多反应堆路由、默认 loop 归属与跨 shard 信号量唤醒；尚未做每 shard 上万任务的生产级压力基线。
@@ -331,6 +341,6 @@ ctest --test-dir build -C Debug # 全部测试目标（含集成示例；Windows
 - **`AsyncSemaphore`的double-check竞态窗口**：只测立即获取与阻塞后release，未构造"await_ready判定后、await_suspend前配额被释放"的竞态。
 - **原生后端的 `submit(f)` 内联退化路径**：io_uring/I/O Ring测试只走`AsyncWrite`，没有以原生后端构造 `AsyncOp`（注入 future→done 适配）的用例。
 - **`resumedCount()`的计数语义**：只断言`>=0`，未验证每次恢复确实+1。
-- **`ThreadPoolConfig::WaitTimeout`生效性**：该配置此前未接线的问题已修正（`ThreadPool.cpp` 将 `WaitTimeout()` 传给 `StableThread` 的 `waitTimeoutMs`），现有用例未覆盖"把等待时长设成N确实按N等待"。
+- **`ThreadPoolConfig::WaitTimeout`生效性**：`WaitTimeoutValuesKeepPoolResponsive` 已覆盖负值夹取为1ms与0/1/250ms三种取值下池仍及时消费积压；但内部实际等待时长不可从公开API观测，队列级超时由§1 QueueTest覆盖。
 
 补这些用例时的建议顺序：动态伸缩端到端→窃取端到端→teardown级联（三项都是曾经真出过问题的地方）。

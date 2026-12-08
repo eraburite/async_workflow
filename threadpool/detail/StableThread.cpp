@@ -76,6 +76,12 @@ void StableThread::Wake() {
     }
 }
 
+void StableThread::StopQueue() {
+    for (auto& queue : m_privateQueues) {
+        queue.stop();
+    }
+}
+
 bool StableThread::TakeOwnTask(tpdetail::MyTask::Ptr& out) {
     for (auto& queue : m_privateQueues) {
         if (queue.try_pop_front(out)) {
@@ -111,16 +117,23 @@ void StableThread::ApplyVisitor(IThreadVisitor* visitor) {
 
 void StableThread::Loop() {
     while (!m_mediator->IsStopping()) {
+        NoteLoopIteration();
         tpdetail::MyTask::Ptr task;
+        SetActivity(WorkerActivity::eTakeOwn);
         if (!TakeOwnTask(task)) {
+            SetActivity(WorkerActivity::eTakeCommon);
             m_mediator->GetPrimaryQueueTask(task, 0);
         }
         if (!task) {
+            SetActivity(WorkerActivity::eSteal);
             StealTask(task);
         }
         if (!task) {
             // 单一有限等待即可：CommitTask/公共队列 Push 都会 Wake 全部私有队列。
+            SetActivity(WorkerActivity::eWait);
+            const auto waitStart = Clock::now();
             auto waited = m_privateQueues[0].pop_front(m_config.waitTimeoutMs);
+            NoteIdle(ToUs(Clock::now() - waitStart));
             if (waited) {
                 task = std::move(*waited);
             }
@@ -129,6 +142,7 @@ void StableThread::Loop() {
             continue;
         }
 
+        SetActivity(WorkerActivity::eExecute);
         const auto enqueueTime = task->EnqueueTime();
         m_mediator->OnTaskStarted();
         const auto start = Clock::now();
@@ -136,5 +150,7 @@ void StableThread::Loop() {
         const auto end = Clock::now();
         m_mediator->OnTaskFinished(task, ToUs(end - start),
                                    enqueueTime < start ? ToUs(start - enqueueTime) : 0);
+        NoteTaskExecuted();
     }
+    SetActivity(WorkerActivity::eExit);
 }

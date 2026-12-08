@@ -30,6 +30,10 @@ public:
 
     void CommitTask(tpdetail::MyTask::Ptr task);
 
+    // 关停私有队列：置 stopped 并唤醒，使限时/无限等待确定性退出。
+    // 只 Wake() 不 stop() 时等待谓词恒 false，只能靠超时兜底，偶发永久挂起。
+    void StopQueue();
+
     // 启动包裹线程钩子；丢弃全部排队任务并通知等待方。
     void Start(std::function<void()> onThreadStart, std::function<void()> onThreadStop);
     std::size_t DiscardAndNotify();

@@ -1,4 +1,4 @@
-# 19 个示例；三模块集成示例带断言，注册为 ctest 用例。
+# 20 个示例；三模块集成示例带断言，注册为 ctest 用例。
 function(async_workflow_example name source)
     add_executable(${name} ${source})
     target_link_libraries(${name} PRIVATE
@@ -27,6 +27,7 @@ async_workflow_example(dagflow_dump dagflow_dump.cpp)
 async_workflow_example(dagflow_mutable dagflow_mutable.cpp)
 
 async_workflow_example(coroio_demo coroio_demo.cpp)
+async_workflow_example(coroio_shard coroio_shard.cpp)
 async_workflow_example(coroio_iouring_demo coroio_iouring_demo.cpp)
 async_workflow_example(coroio_ioring_demo coroio_ioring_demo.cpp)
 

@@ -10,6 +10,7 @@ add_library(threadpool STATIC
     IThreadPoolMediator.h
     ITaskForwardProxy.h
     IThreadVisitor.h
+    WorkerSnapshot.h
     strategies/RoundRobinStrategy.h
     strategies/RoundRobinStrategy.cpp
     strategies/HashStripingStrategy.h

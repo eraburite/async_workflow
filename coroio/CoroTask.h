@@ -19,11 +19,19 @@ class CoroTask;
 namespace detail {
 
 // 共享状态：帧释放后仍可由 done()/await_resume() 查询结果。
+//
+// 生命周期铁律（见 CHANGELOG §1）：
+// - 协程一旦启动（started=true），帧的所有权属运行时；完成（final_suspend=suspend_never）
+//   时由"最后一次 resume 该协程的线程"在 resume() 尾部自动销毁。
+// - 因此任何线程都不得对已启动帧调用 handle.destroy()：那会与恢复线程写返回槽竞态，
+//   造成 heap-use-after-free。destroyIfSafe() 只处理从未启动的帧。
+// - 代价：启动后永久挂起且无人恢复的帧会泄漏；调用方必须收割（get()/await），
+//   这与既有契约一致。
 template <class T>
 struct TaskState {
     std::promise<T> result;
     std::atomic<bool> finished{false};
-    std::atomic<bool> frameDestroyed{false};
+    std::atomic<bool> started{false};
     std::mutex mtx;
     std::coroutine_handle<> continuation{};
 };
@@ -41,29 +49,39 @@ struct CoroPromiseBase {
 
     std::suspend_always initial_suspend() noexcept { return {}; }
 
-    // 对称转移：完成时把续延交给 final_awaiter 返回的句柄，
-    // 使 await_resume() 能安全销毁被等待任务的帧。
-    struct FinalAwaiter {
-        bool await_ready() const noexcept { return false; }
+    // 完成即由恢复线程在 resume() 尾部释放帧。
+    // 不能用对称转移：那会让 finished 在 await_suspend 内发布，owner 线程看到后
+    // 立即 destroy 帧，而恢复线程尚未退出收尾代码（写返回槽）→ UAF。
+    std::suspend_never final_suspend() noexcept { return {}; }
 
-        std::coroutine_handle<> await_suspend(std::coroutine_handle<Derived> h) noexcept {
-            State& s = *h.promise().st;
-            s.finished.store(true, std::memory_order_release);
-            std::coroutine_handle<> cont;
-            {
-                std::lock_guard<std::mutex> lock(s.mtx);
-                cont = s.continuation;
-                s.continuation = {};
-            }
-            return cont ? cont : std::noop_coroutine();
+    void publishFinished() noexcept {
+        st->finished.store(true, std::memory_order_release);
+    }
+
+    void resumeContinuation() {
+        std::coroutine_handle<> cont;
+        {
+            std::lock_guard<std::mutex> lock(st->mtx);
+            cont = st->continuation;
+            st->continuation = {};
         }
+        if (!cont) {
+            return;
+        }
+        // 续延仍回到"当前恢复线程"所属的 shard；无 loop 时直接就地恢复。
+        EventLoop* loop = detail::resolveLoop(nullptr);
+        if (loop && loop->running()) {
+            loop->enqueue(cont);
+        } else {
+            cont.resume();
+        }
+    }
 
-        void await_resume() const noexcept {}
-    };
-
-    FinalAwaiter final_suspend() noexcept { return {}; }
-
-    void unhandled_exception() { st->result.set_exception(std::current_exception()); }
+    void unhandled_exception() {
+        st->result.set_exception(std::current_exception());
+        publishFinished();
+        resumeContinuation();
+    }
 };
 
 template <class T, class Task>
@@ -71,13 +89,19 @@ struct CoroPromise : CoroPromiseBase<T, Task, CoroPromise<T, Task>> {
     template <class U>
     void return_value(U&& value) {
         this->st->result.set_value(std::forward<U>(value));
+        this->publishFinished();
+        this->resumeContinuation();
     }
 };
 
 // void 特化：promise 只有 return_void（MSVC 不允许同一 promise 同时声明两者）。
 template <class Task>
 struct CoroPromise<void, Task> : CoroPromiseBase<void, Task, CoroPromise<void, Task>> {
-    void return_void() { this->st->result.set_value(); }
+    void return_void() {
+        this->st->result.set_value();
+        this->publishFinished();
+        this->resumeContinuation();
+    }
 };
 
 template <class T, class Derived>
@@ -92,27 +116,26 @@ private:
     Handle handle_{};
     std::shared_ptr<State> st_;
     std::future<T> fut_;
-    bool started_ = false;
 
     CoroTaskBase(Handle h, std::shared_ptr<State> st)
         : handle_(h), st_(std::move(st)), fut_(st_->result.get_future()) {}
+
+    void markStarted() noexcept {
+        if (st_) {
+            st_->started.store(true, std::memory_order_release);
+        }
+    }
 
     void destroyIfSafe() noexcept {
         if (!handle_ || !st_) {
             return;
         }
-        if (st_->frameDestroyed.load(std::memory_order_acquire)) {
-            handle_ = {};
-            return;
+        // 只有从未启动的帧才归本对象所有；已启动帧由运行时在 resume() 尾部释放，
+        // 这里若 destroy 会与恢复线程 double-free / use-after-free。
+        if (!st_->started.load(std::memory_order_acquire)) {
+            handle_.destroy();
         }
-        // 只在"从未启动"或"已停在 final_suspend"时销毁；
-        // 挂在外部 await 上时销毁会与后端完成回调竞态，故主动放弃所有权。
-        if (st_->finished.load(std::memory_order_acquire) || !started_) {
-            if (!st_->frameDestroyed.exchange(true, std::memory_order_acq_rel)) {
-                handle_.destroy();
-            }
-            handle_ = {};
-        }
+        handle_ = {};
     }
 
 public:
@@ -125,10 +148,8 @@ public:
     CoroTaskBase(CoroTaskBase&& other) noexcept
         : handle_(other.handle_),
           st_(std::move(other.st_)),
-          fut_(std::move(other.fut_)),
-          started_(other.started_) {
+          fut_(std::move(other.fut_)) {
         other.handle_ = {};
-        other.started_ = false;
     }
 
     CoroTaskBase& operator=(CoroTaskBase&& other) noexcept {
@@ -137,9 +158,7 @@ public:
             handle_ = other.handle_;
             st_ = std::move(other.st_);
             fut_ = std::move(other.fut_);
-            started_ = other.started_;
             other.handle_ = {};
-            other.started_ = false;
         }
         return *this;
     }
@@ -151,15 +170,17 @@ public:
 
     // 当前线程同步驱动（惰性启动）。
     void start() {
-        if (handle_ && !st_->finished.load(std::memory_order_acquire) && !started_) {
-            started_ = true;
+        if (handle_ && !st_->finished.load(std::memory_order_acquire) &&
+            !st_->started.load(std::memory_order_acquire)) {
+            markStarted();
             handle_.resume();
         }
     }
 
     void startOn(EventLoop& loop) {
-        if (handle_ && !st_->finished.load(std::memory_order_acquire) && !started_) {
-            started_ = true;
+        if (handle_ && !st_->finished.load(std::memory_order_acquire) &&
+            !st_->started.load(std::memory_order_acquire)) {
+            markStarted();
             loop.enqueue(handle_);
         }
     }
@@ -178,7 +199,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(st->mtx);
             st->continuation = h;
-            // double-check：注册窗口内可能已完成，final_awaiter 就拿不到续延。
+            // double-check：注册窗口内可能已完成，completion 就拿不到续延。
             if (st->finished.load(std::memory_order_acquire)) {
                 st->continuation = {};
                 ready = h;
@@ -195,32 +216,24 @@ public:
             return;
         }
 
-        if (!st->finished.load(std::memory_order_acquire)) {
-            started_ = true;
+        if (!st->finished.load(std::memory_order_acquire) &&
+            !st->started.load(std::memory_order_acquire)) {
+            markStarted();
             handle_.resume();
-            // 之后不能触碰 this：对称转移可能已让外层协程销毁本任务对象。
+            // 之后不能触碰 this：完成路径可能已让外层续延销毁本任务对象。
         }
     }
 
     T await_resume() {
-        std::shared_ptr<State> st = st_;
-        struct FrameGuard {
-            Handle h;
-            std::shared_ptr<State> s;
-            ~FrameGuard() {
-                if (h && s && !s->frameDestroyed.exchange(true, std::memory_order_acq_rel)) {
-                    h.destroy();
-                }
-            }
-        } guard{handle_, st};
-        handle_ = {};
+        // 帧由恢复线程在 resume() 尾部自动释放，这里不再销毁。
         return fut_.get();
     }
 
     // 驱动到完成并取结果；异常重新抛出。
     T get() {
-        if (handle_ && !st_->finished.load(std::memory_order_acquire)) {
-            started_ = true;
+        if (handle_ && !st_->finished.load(std::memory_order_acquire) &&
+            !st_->started.load(std::memory_order_acquire)) {
+            markStarted();
             handle_.resume();
         }
         return fut_.get();

@@ -82,8 +82,6 @@ void EventLoop::run() {
         std::lock_guard<std::mutex> lock(mtx_);
         reactorId_ = std::this_thread::get_id();
     }
-    running_.store(true, std::memory_order_release);
-
     std::shared_ptr<tpbase::IEventPump> activePump;
     {
         std::lock_guard<std::mutex> lock(mtx_);
@@ -94,6 +92,11 @@ void EventLoop::run() {
         pump_.reset();
         activePump.reset();
     }
+
+    // running_ 严格表示"事件泵已就绪、可安全 enqueue/wake"。
+    // 必须在 open() 之后发布：否则 EventLoopGroup::start()/ReactorScope 以 running()
+    // 作为提交就绪信号时，提交线程的 wake() 会与泵初始化并发（见 CHANGELOG §3）。
+    running_.store(true, std::memory_order_release);
 
     std::deque<std::coroutine_handle<>> batch;
     for (;;) {

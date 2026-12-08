@@ -65,6 +65,7 @@ public:
     void ForeachThread(IThreadVisitor& visitor);
     ThreadPoolStatistics GetStatistics() const;
     void SetStatisticsCallback(std::function<void(const ThreadPoolStatistics&)> callback);
+    std::vector<WorkerSnapshot> ThreadStates() const;
 
     // IThreadPoolMediator
     std::size_t GetThreadPeerCount() const override;
@@ -113,6 +114,8 @@ private:
     std::atomic<uint64_t>    m_maxWaitUs{0};
 
     std::atomic<std::size_t> m_nextVariableIndex{0};
+    // 监控线程探针（监控线程非 LivedThreadBase，单独持有并随快照汇报）。
+    WorkerProbe m_monitorProbe{"tp-monitor"};
     mutable std::mutex m_monitorMutex;
     std::condition_variable m_monitorCv;
     mutable std::mutex m_stateMutex;
@@ -163,6 +166,25 @@ ThreadPoolStatistics ThreadPool::GetStatistics() const { return m_Impl->GetStati
 
 void ThreadPool::SetStatisticsCallback(std::function<void(const ThreadPoolStatistics&)> callback) {
     m_Impl->SetStatisticsCallback(std::move(callback));
+}
+
+std::vector<WorkerSnapshot> ThreadPool::ThreadStates() const { return m_Impl->ThreadStates(); }
+
+void ThreadPool::DumpThreadStates(std::ostream& os) const {
+    for (const auto& snapshot : ThreadStates()) {
+        os << snapshot.Describe() << '\n';
+    }
+}
+
+void ThreadPool::LogThreadStates(const char* reason) const {
+    if (reason != nullptr && *reason != '\0') {
+        LOGW("ThreadPool", "=== thread states (%s) ===", reason);
+    } else {
+        LOGW("ThreadPool", "=== thread states ===");
+    }
+    for (const auto& snapshot : ThreadStates()) {
+        LOGW("ThreadPool", "%s", snapshot.Describe().c_str());
+    }
 }
 
 void ThreadPool::EnqueueTask(std::function<bool(tpdetail::MyTask*)> callable,
@@ -371,6 +393,9 @@ void ThreadPool::Impl::Shutdown(ThreadPoolShutdownMode mode) {
             std::lock_guard<std::mutex> lock(m_threadsMutex);
             for (auto& thread : m_stableThreads) {
                 thread->RequestStop();
+                // 只 notify 不置 stopped 不可靠：等待谓词 m_stopped||!empty 的
+                // m_stopped 恒 false，只能靠超时兜底，偶发永久挂起（CHANGELOG §2.1）。
+                thread->StopQueue();
                 thread->Wake();
                 stable.push_back(thread);
             }
@@ -475,6 +500,30 @@ void ThreadPool::Impl::SetStatisticsCallback(
     m_statisticsCallback = std::move(callback);
 }
 
+std::vector<WorkerSnapshot> ThreadPool::Impl::ThreadStates() const {
+    std::vector<std::shared_ptr<StableThread>> stable;
+    std::vector<std::shared_ptr<VariableThread>> variable;
+    {
+        std::lock_guard<std::mutex> lock(m_threadsMutex);
+        stable = m_stableThreads;
+        for (auto& thread : m_variableThreads) {
+            variable.push_back(thread);
+        }
+    }
+    std::vector<WorkerSnapshot> result;
+    result.reserve(stable.size() + variable.size() + 1);
+    for (const auto& thread : stable) {
+        result.push_back(thread->ProbeSnapshot());
+    }
+    for (const auto& thread : variable) {
+        result.push_back(thread->ProbeSnapshot());
+    }
+    if (m_config.EnableMonitor() && m_monitorThread.joinable()) {
+        result.push_back(m_monitorProbe.Snapshot("running"));
+    }
+    return result;
+}
+
 void ThreadPool::Impl::ForeachThread(const std::function<void(std::size_t)>& visitor) {
     std::vector<std::shared_ptr<StableThread>> threads;
     {
@@ -514,11 +563,15 @@ void ThreadPool::Impl::MonitorLoop() {
     const auto interval = m_config.CheckScalingTimeInterval();
     for (;;) {
         {
+            m_monitorProbe.SetActivity(WorkerActivity::eWait);
             std::unique_lock<std::mutex> lock(m_monitorMutex);
             if (m_monitorCv.wait_for(lock, interval, [this] { return m_monitorStop.load(); })) {
                 break;
             }
         }
+
+        m_monitorProbe.NoteLoopIteration();
+        m_monitorProbe.SetActivity(WorkerActivity::eScan);
 
         const ThreadPoolContext context = BuildContext();
         const ScalingAction action = m_scaling->Evaluate(
@@ -530,6 +583,20 @@ void ThreadPool::Impl::MonitorLoop() {
         }
         ReclaimVariableThreads();
         ReclaimDeadStableThreads();
+
+        // 停滞巡检：仅当 worker 长时间无循环进展且不在 execute 时输出 WARN 快照。
+        {
+            const auto now = WorkerProbe::Clock::now();
+            std::vector<std::shared_ptr<StableThread>> stable;
+            std::vector<std::shared_ptr<VariableThread>> variable;
+            {
+                std::lock_guard<std::mutex> lock(m_threadsMutex);
+                stable = m_stableThreads;
+                for (auto& thread : m_variableThreads) variable.push_back(thread);
+            }
+            for (auto& thread : stable) thread->ReportStallIfNeeded(now);
+            for (auto& thread : variable) thread->ReportStallIfNeeded(now);
+        }
 
         const ThreadPoolStatistics stats = GetStatistics();
         if (m_statisticsCallback) {

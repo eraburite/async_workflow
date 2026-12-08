@@ -151,7 +151,7 @@ Windows文件系统与WSL的drvfs挂载都不区分大小写，所以一直没�
 | `TimeTest` | 秒表计时 |
 
 原先这6个工具用例挂在`DagFlowToolsTest`/`DagFlowDistanceCalculatorTest`名下（`dagflow_tests`40→34用例，base_tests+26），职责归属与测试归属现在一致。
-全量回归（Windows/MSVC Debug+Linux/GCC WSL双平台）：`base26/threadpool30/dagflow34/coroio16`全绿；Linux另有`coroio_iouring5`（原生io_uring）全绿，Windows`coroio_ioring5`运行时SKIP（Win10无该API set）。
+全量回归（Windows/MSVC Debug+Linux/GCC WSL双平台）：`base27/threadpool35/dagflow34/coroio18`全绿；Linux另有`coroio_iouring5`（原生io_uring）全绿，Windows`coroio_ioring5`运行时SKIP（Win10无该API set）。
 
 ## 7. 有意**没有**搬的东西
 

@@ -1,4 +1,4 @@
-// base 层基础设施 gtest：26 个用例，用例名与目的见 doc/TESTS.md §1。
+// base 层基础设施 gtest：27 个用例，用例名与目的见 doc/TESTS.md §1。
 // 只使用经典 gtest 宏（TEST / EXPECT_* / ASSERT_* / SUCCEED），兼容 gtest 1.7。
 
 #include <atomic>
@@ -395,6 +395,41 @@ TEST(EventPumpTest, MultipleWakesMayCoalesce) {
     std::cout << "[EventPumpTest] second wait after 3 wakes: "
               << (again ? "awake" : "timeout") << "\n";
     SUCCEED();
+    pump->close();
+}
+
+TEST(EventPumpTest, ConcurrentWakeDuringOpenIsSafe) {
+    // 回归 CHANGELOG §3：open() 入口即发布 m_open、随后才创建 fd/HANDLE，
+    // 并发 wake 会读写半初始化资源。修复后 open/close/wake 加互斥，
+    // m_open 在资源就绪后才置位。本用例压测竞争窗口不崩溃/不死锁，
+    // 且 open 之后的 wake 仍可靠送达。
+    auto pump = tpbase::createEventPump();
+    if (!pump) {
+        std::cout << "[EventPumpTest] createEventPump() returned null, skip body\n";
+        return;
+    }
+
+    constexpr int kRounds = 200;
+    for (int round = 0; round < kRounds; ++round) {
+        std::atomic<bool> go{false};
+        std::thread waker([&] {
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (int i = 0; i < 50; ++i) {
+                pump->wake();  // 竞争 open 初始化 / 已 open / close 各阶段
+            }
+        });
+        go.store(true, std::memory_order_release);
+        ASSERT_TRUE(pump->open());
+        waker.join();
+        pump->close();
+    }
+
+    // open 完成之后的 wake 必须可靠送达（合并语义下至少唤醒一次）。
+    ASSERT_TRUE(pump->open());
+    pump->wake();
+    EXPECT_TRUE(pump->wait(1000));
     pump->close();
 }
 

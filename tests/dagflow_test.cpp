@@ -568,15 +568,21 @@ TEST(DagFlowTest, PoolStatisticsPassThrough) {
     pipeline.addTask<WorkTask>({b}, "s3", nullptr, &c2);
 
     dagflow::DagStatus status = pipeline.execute(dagflow::ScheduleMode::Wave);
-    const ThreadPoolStatistics stats = pipeline.poolStatistics();
 
     EXPECT_TRUE(status.isOK());
     EXPECT_EQ(1, c0.load());
     EXPECT_EQ(1, c1.load());
     EXPECT_EQ(1, c2.load());
+    // 统计在任务 future 完成之后由 OnTaskFinished 累加，execute() 返回时
+    // 最后一笔可能尚未落账；轮询到与图级报告一致再断言（CHANGELOG §4）。
+    const std::size_t graphCompleted = pipeline.lastReport().completed;
+    EXPECT_TRUE(waitUntil([&pipeline, graphCompleted]() {
+        return pipeline.poolStatistics().completed >= graphCompleted;
+    }, 2000));
+    const ThreadPoolStatistics stats = pipeline.poolStatistics();
     EXPECT_GE(stats.submitted, 3u);
     EXPECT_GE(stats.completed, 3u);
-    EXPECT_EQ(pipeline.lastReport().completed, stats.completed);
+    EXPECT_GE(stats.completed, graphCompleted);
 }
 
 TEST(DagFlowTest, MaxParallelismAnalysis) {

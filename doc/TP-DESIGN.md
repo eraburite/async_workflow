@@ -51,6 +51,7 @@ async_workflow_dev/
 │   ├── IThreadPoolMediator.h         # 线程↔池中介（取任务/取同伴）
 │   ├── ITaskForwardProxy.h           # 任务状态+执行代理
 │   ├── IThreadVisitor.h              # 线程访问者（亲和性/优先级）
+│   ├── WorkerSnapshot.h              # 维测快照类型（WorkerActivity/WorkerSnapshot/WorkerProbe）
 │   ├── strategies/                   # ──策略实现（对外但成套，每类.h+.cpp）
 │   │   ├── RoundRobinStrategy.*      # 轮询分派
 │   │   ├── HashStripingStrategy.*    # 哈希条带化分派
@@ -66,7 +67,7 @@ async_workflow_dev/
 │       ├── TPriority.h               # 优先级号（仅服务MyTask）
 │       ├── LivedThreadBase.h/.cpp    # 线程基类（生命周期/执行循环）
 │       ├── StableThread.h/.cpp       # 固定线程（私有队列+窃取）
-│       └── VariableThread.h/.cpp     # 动态线程（辅助长耗时队列）
+│       └── VariableThread.h/.cpp     # 动态线程（公共队列优先，辅助队列预留）
 ├── base/                             # 通用基础设施库（tpbase）：13个单件头全对外，无detail/
 │   ├── queue/                        # 线程安全容器族（本模块是主要消费方）：ThreadSafeDeQueue/
 │   │                                 # TPriorityQueue/CircularQueue/TRingBufferQueue
@@ -155,12 +156,13 @@ async_workflow_dev/
 - 取消语义：`dispatchExecute` 返回 `bool`，`false`（执行中被取消）时写入“cancelled”异常并计入取消统计。
 - `LifetimeGuard` 保证线程退出时的清理回调异常不外泄（仅 `LOGE`）。
 
-### 3.6 动态伸缩
+### 3.6 动态伸缩与关停
 
 - **监控线程**（`MonitorLoop`，`EnableMonitor=true` 时启动）：按 `CheckScalingTimeInterval` 周期采集 `ThreadPoolContext` 快照，调用扩缩容策略，执行 `ExecuteExpansion`/`ExecuteShrinkage`。
-- **扩容**：创建 `VariableThread` 处理 `eLongTime` 优先级任务（辅助长耗时队列），总量不超过 `maxThreadNum`。
-- **缩容/回收**：`ExecuteShrinkage` 从尾部标记退出；`ReclaimVariableThreads` 按存活调度次数（`VariableThread::CanBeShutdown`，`VariableThreadLifetime` 默认 50）回收空闲动态线程。
+- **扩容**：创建 `VariableThread`，总量不超过 `maxThreadNum`。动态线程**公共队列优先**：先非阻塞取公共队列 `GetPrimaryQueueTask(task,0)`，空闲时再 1ms 限时取辅助队列 `GetSecondaryQueueTask(task,1)`（保留空闲退避）。辅助队列 `m_longQueue` **当前无写入方**（`SubmitJob` 的 `int priority` 只存不判），属预留接缝；若公共队列持续有任务，辅助任务会被延迟——这是"公共优先"的预期取舍。
+- **缩容/回收**：`ExecuteShrinkage` 从尾部标记退出；`ReclaimVariableThreads` 用 `VariableThread::CanBeShutdown` 回收——判定为 `lifetime<=0 || IsStopping() || IsDead()`。**必须纳入 `IsDead()`（`eStopped`）**：`RequestStop` 后线程退出置 `eStopped`，否则该线程永远留在 `m_variableThreads` 成为僵尸、虚高线程数并阻止后续缩容。`VariableThreadLifetime` 默认 50。
 - **固定线程补充**：`ReclaimDeadStableThreads` 检测 `IsDead()` 的固定线程并重建（保持 `minThreadNum` 容量）。
+- **关停流程**（`Shutdown`）：`RequestStop()→StopQueue()→Wake()→Join()`。`StableThread::StopQueue()` 对私有队列置 stopped 并唤醒——**只 notify 不置 stopped 不可靠**：等待谓词 `m_stopped||!empty` 的 `m_stopped` 恒 false，worker 只能靠超时兜底，在 MSVC 通用 `condition_variable_any` 下偶发不再返回导致 `Join` 永久阻塞。
 
 ### 3.7 统计监测
 
@@ -180,6 +182,15 @@ async_workflow_dev/
 - **平台宏隔离到 CMake**：CPU 亲和性拆成 `base/platform/ThreadAffinity_win.cpp`/`ThreadAffinity_posix.cpp`，由 `base/CMakeLists.txt` `if(WIN32)` 选择编译；编译期 `LIKELY/UNLIKELY` 由 `TP_COMPILER_MSVC=0/1`（base 上 PUBLIC 注入）展开，源码不出现 `#if defined(_WIN32)`。
 - 日志 spdlog 由 `TP_ENABLE_SPDLOG`（CMake 选项，默认 ON）+ `__has_include` 双开关，无 spdlog 自动回退 `printf`。
 
+### 3.10 维测：worker 状态快照与停滞巡检
+
+把调试期"打印阶段/迭代"的临时手段整理为正式、低开销能力（CHANGELOG §5）：
+
+- **公共头** `threadpool/WorkerSnapshot.h`：`enum class WorkerActivity{init,take-own,take-common,steal,wait,execute,shared-pop,scan,exit}`；`struct WorkerSnapshot{name,status,activity,iterations,tasks,idleUs;Describe()}`。
+- **公共探针** `LivedThreadBase`（固定/动态线程共同基类）：热路径 `SetActivity/NoteLoopIteration/NoteTaskExecuted`，每次 1~3 次 relaxed 原子写、无锁无格式化；采集 `ProbeSnapshot()` 在调用方线程拼装字符串；停滞 `ReportStallIfNeeded(now)` 仅当活动非 `execute`（长任务属正常）且超过阈值无循环进展时，输出一行 WARN 快照，同一停滞窗口只报一次。阈值默认 3000ms，环境变量 `TP_STALL_WARN_MS` 覆盖。
+- **埋点覆盖**：`StableThread::Loop`（take-own/take-common/steal/wait/execute/exit）、`VariableThread::Loop`（shared-pop/take-common/execute/exit）、监控线程（wait/scan，独立探针随快照汇报）。
+- **公共 API**：`ThreadPool::ThreadStates()/DumpThreadStates(os)/LogThreadStates(reason)`。监控线程每轮对全部 worker 巡检（需 `EnableMonitor=true`）；未开监控的池用手动 `LogThreadStates` 入口。
+
 ---
 
 ## 4. 各类详细设计
@@ -190,6 +201,7 @@ async_workflow_dev/
 - **接口**：
   - `SubmitJob(routingKey,priority,timeout,f,args...)->std::future<ReturnType>`：模板封装任务，内部用 `threadpool_detail` 命名空间的模板类 `TaskProxy<R,Fn>`（继承 `ITaskForwardProxy`）绑定 `std::promise`，`dispatchExecute` 返回 bool 表达成功/取消。
   - `Flush()` 丢弃未执行任务；`ForeachThread(visitor)` 对每个固定线程应用访问者；`Shutdown(mode)` 按退出策略关闭；`GetStatistics()`；`SetStatisticsCallback(cb)`。
+  - 维测（见§3.10）：`ThreadStates()->std::vector<WorkerSnapshot>`、`DumpThreadStates(os)`、`LogThreadStates(reason=nullptr)`。
 - 静态方法 `IsCurrentTaskCancelled()`/`CancelCurrentTask()`（基于 `thread_local` 当前任务指针）支持任务协作式取消。
 - 另有两个公开构造（均按值接收 `ThreadPoolConfig`）：`ThreadPool(ThreadPoolConfig cfg = {})` 与 `ThreadPool(ThreadPoolConfig cfg, onThreadStart, onThreadStop = {})`——后一个用于在 worker 线程启动/退出时挂钩子（例如在线程内设置名字、注册到外部监控）。
 
@@ -224,7 +236,7 @@ async_workflow_dev/
 
 - **LivedThreadBase**：封装 `std::thread` 生命周期；`Setup` 启动线程，`Run` 主循环（`eInit→eRunning` CAS，避免启动前已收到停止信号时覆盖）；类内无 `ExecuteTask` 方法，执行耗时由 `StableThread::Loop`/`VariableThread::Loop` 在调用 `task->Execute()` 前后局部计时并回调 `OnTaskFinished`；`Join` 在释放所有权前 join，保证窃取安全。
 - **StableThread**：固定线程，持有按优先级分桶的私有队列数组 + `TSemaphore`；`GetOwnerTask`(私有)→`GetCommonTask`(公共)→`StealTask`(窃取)三级取任务；窃取拓扑用 `weak_ptr` 存邻居避免引用环。
-- **VariableThread**：动态线程，处理公共队列 + 长耗时辅助队列；空闲退避 1ms；`CanBeShutdown` 按存活调度次数回收。
+- **VariableThread**：动态线程，公共队列优先（0ms 非阻塞）、空闲再 1ms 限时取辅助队列（无写入方，预留接缝）；`CanBeShutdown = lifetime<=0 || IsStopping() || IsDead()`，按存活调度次数或停止/死亡回收。
 
 ### 4.5 接口类
 
@@ -299,11 +311,15 @@ classDiagram
     class LivedThreadBase {
         #thread m_thread
         #atomic~ThreadStatus~ m_status
+        #WorkerProbe m_probe
         +Setup()
         +Run()
         +RequestStop()
         +Join()
         +NativeHandle()
+        +SetActivity()
+        +NoteLoopIteration()
+        +ProbeSnapshot()
     }
     class StableThread {
         -FIFOSchedulerType* m_pSchedulers

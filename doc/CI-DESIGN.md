@@ -103,7 +103,8 @@ examples/coroio_ioring_demo.cpp  Windows I/O Ring后端演示（自动回落）
 ### 4.3 CoroTask<T>（core）
 
 - **职责**：协程任务包装（对标并泛化Test_asio2的`WriteTask`）。
-- **promise**：`std::promise<T> result`+`atomic<bool> finished`；`initial_suspend=suspend_always`（惰性）、`final_suspend` 返回 `FinalAwaiter`（**对称转移**，非 `suspend_never`）——完成时置 `finished`、把 `continuation` 交给等待者；帧由 `await_resume`/析构时的 `destroyIfSafe` 依据 `frameDestroyed` 原子标志显式销毁（避免"调用方destroy与reactor resume尾部并发操作同一帧"的竞态）；**未启动**即析构时才由本类destroy（无泄漏、无双释放）。`done()`基于shared的 `finished` 原子标志，帧释放后仍可查询。
+- **promise**：`std::promise<T> result` + `atomic<bool> finished/started`；`initial_suspend=suspend_always`（惰性）、`final_suspend=suspend_never`。完成序列（`return_value/return_void/unhandled_exception`）：先落结果→`publishFinished()`（release `finished`）→`resumeContinuation()`（取 `continuation`，投回当前 shard 或就地恢复）。
+- **帧所有权铁律**（CHANGELOG §1，修复 heap-use-after-free）：**绝不**用对称转移——那会让 `finished` 在 `await_suspend` 内发布，owner 线程看到后立即 `destroy()` 帧，而恢复线程尚在写返回槽。`suspend_never` 下帧由**最后一次 resume 的线程**在 `resume()` 尾部自动释放；`destroyIfSafe()` 只销毁**从未启动**（`started=false`）的帧，`await_resume()` 不再销毁。代价：启动后被永久挂起、无人恢复的帧会泄漏，调用方必须收割（`get()`/`await`），与既有契约一致。`done()` 基于 shared 的 `finished` 原子标志，帧释放后仍可查询。
 - **接口**：`start()`（当前线程同步驱动）、`startOn(loop)`（交反应堆）、`get()`、`done()`（**无 `waitFor`**：等待方各自轮询 `done()` 兜底）。`get()` 语义：已完成则取结果/重抛；未完成时调用方需先驱动或等待。（没有`release()`：帧所有权完全由协程机制+上述析构规则管理。）
 - void特化：`promise_type::return_void`。
 - **⚠生命周期铁律**（写在头文件注释）：lambda协程体经`this`访问【捕获】，`[&]{...}()`的临时闭包在语句结束即析构→后续恢复访问悬垂。**必须让闭包活得比协程久**（具名body），或把数据作为协程【形参】传入（形参入帧，安全）。（本项目测试/示例即因此从`[&]{...}()`立即调用改为具名闭包。）
@@ -190,10 +191,21 @@ classDiagram
 
 ## 7.本次发现并修复的真实缺陷
 
-1. **协程lambda闭包生命周期**（跨平台，Linux/ASan暴露）：`[&]{...}()`立即调用的闭包临时量提前析构，协程在反应堆线程恢复时访问悬垂`this`。→测试/示例改为**具名闭包**并存活至完成；`CoroTask.h`增加生命周期铁律注释。
-2. **eLongTime作业搁浅**（threadpool既有bug，被本场景高并发暴露）：辅助队列任务在动态线程被监控回收/缩容时，若无存活动态线程则无人消费（固定线程只读primary）。→两处修复：
-   - threadpool：动态线程优先消费辅助队列（`VariableThread::Loop` 先 `GetSecondaryQueueTask` 再 `GetPrimaryQueueTask`）；缩容策略仅在 `activeThreads==0 && backlog==0` 时返回 `eShrink`（`DefaultScalingStrategy`）；回收按存活调度次数判定（`ReclaimVariableThreads` + `VariableThread::CanBeShutdown`，`VariableThreadLifetime` 默认 50）；
-   - coroio：`ThreadPoolProvider`默认改投`eNormal`（专用IO池由固定线程消费，最稳），`eLongTime` 未暴露给 coroio。→修复前压力测试40次约40%挂起；修复后40/40通过。
+完整清单见 `doc/CHANGELOG.md`。摘要：
+
+1. **协程帧 use-after-free**（跨平台，ASan暴露）：`final_suspend=FinalAwaiter` 对称转移时 `finished` 在 `await_suspend` 内发布，owner 线程据此 `destroy()` 帧，恢复线程尚在写返回槽。→改为 `suspend_never`，帧由恢复线程在 `resume()` 尾部释放，`destroyIfSafe()` 只销毁未启动帧（见§4.3）。
+2. **事件泵"先发布、后初始化"data race**（Linux TSan 17处 / Windows 同类）：`open()` 入口即置 `m_open`、随后才建 fd/HANDLE，并发 `wake()` 读写半初始化资源；`EventLoop::running_` 也在 `open()` 之前发布。→`open/close/wake` 加互斥、`m_open` 资源就绪后才发布、`wait()` 取句柄快照；`running_` 移到 `open()` 之后（见§4.1/§4.3）。
+3. **线程池关停挂起与动态线程僵尸**：`Shutdown` 只 notify 不置队列 stopped，worker 卡在通用 `condition_variable_any` 限时等待→新增 `StableThread::StopQueue()`；`CanBeShutdown` 未纳入 `eStopped`→缩容后的动态线程永不回收。→两处均已修，动态线程改为**公共队列优先**（先非阻塞取 primary、空闲再限时取 secondary），`m_longQueue` 仍为无写入方的预留接缝（见[TP-DESIGN.md](TP-DESIGN.md)§3.6）。
+4. **协程lambda闭包生命周期**（跨平台，Linux/ASan暴露）：`[&]{...}()`立即调用的闭包临时量提前析构，协程在反应堆线程恢复时访问悬垂`this`。→测试/示例改为**具名闭包**并存活至完成；`CoroTask.h`增加生命周期铁律注释。
+5. **eLongTime作业搁浅**（threadpool既有bug，被本场景高并发暴露）：辅助队列任务在动态线程被监控回收/缩容时，若无存活动态线程则无人消费（固定线程只读primary）。→缩容策略仅在 `activeThreads==0 && backlog==0` 时返回 `eShrink`（`DefaultScalingStrategy`）；`ThreadPoolProvider`默认投`eNormal`，`eLongTime` 未暴露给 coroio。→修复前压力测试40次约40%挂起；修复后40/40通过。
+
+### 7.1 消毒器用法
+
+并发缺陷（帧 UAF、事件泵 data race）由消毒器定位，复现实验按平台：
+
+- **Linux/WSL TSan**：WSL2 下 TSan 因 ASLR 随机化会误报，需先 `setarch $(uname -m) -R` 关闭 ASLR 再跑；修复前报 17 处 data race，修复后 0。源码无需改动。
+- **MSVC ASan**：`/fsanitize=address`。MSVC ASan 与预编译 Google Benchmark 库 ABI 冲突，消毒器构建须 `-DBUILD_BENCHMARKS=OFF`（并用 tests-only 配置）。本轮 `build_asan` 下 6 套件全绿，帧生命周期/事件泵并发用例各 ×20 轮无报告。
+- Git Bash 下传递 `/fsanitize=address` 会被误当 Unix 路径转换，需 `export MSYS2_ARG_CONV_EXCL='*'`；链接测试程序还需把 Windows SDK 的 `bin/<ver>/x64`（含 `rc.exe`）加入 PATH。
 
 ## 8.已知约束
 
@@ -212,7 +224,7 @@ cmake --build build --target tpbase coroio coroio_tests coroio_demo coroio_iouri
 
 - Windows：`base/platform/EventPump_win32.cpp`（由base的CMake选择）；SDK提供`<ioringapi.h>`时编译`IoRingProvider`+构建`coroio_ioring_tests`/`coroio_ioring_demo`。I/O Ring是Win11+特性，Windows10上 API set 符号探测失败→测试GTEST_SKIP、demo自动回退线程池，程序不会加载失败（全程不静态链接api-ms-win-core-ioring）。探测成功后`submitWrite`走原生写链路，`nativeAsync()`反映完整初始化结果。
 - Linux/WSL：`base/platform/EventPump_epoll.cpp`；`find_library(uring)`命中才把 `IoUringProvider` 编译为原生实现，否则安全回落。`coroio_iouring_tests` 在 Linux 始终注册，用例内先经 `supported()` 运行时探测：除 `io_uring_queue_init()` 外还会提交 NOP 并带超时等待 CQE，WSL2 等内核禁用 io_uring 的环境会整组 SKIP，不会因 `wait_cqe` 永久阻塞。
-- 全量回归（本机Windows/Debug）：base26/threadpool30/dagflow34/coroio16全绿，coroio_iouring5（Linux）全绿；coroio_ioring5（Windows）运行时SKIP（本机为Win10，属预期降级）；coroio压力40轮、io_uring压力30轮均0失败。
+- 全量回归（本机Windows/Debug）：base27/threadpool35/dagflow34/coroio18全绿，coroio_iouring5（Linux）全绿；coroio_ioring5（Windows）运行时SKIP（本机为Win10，属预期降级）；随机shuffle×15、4实例并发×12轮、benchmark/20示例×10轮、MSVC ASan帧生命周期与事件泵用例×20轮均0失败/0报告。
 
 ---
 

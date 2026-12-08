@@ -56,6 +56,7 @@ async_workflow_dev/
 │   ├── IThreadPoolMediator.h  线程↔池中介（取任务、取同伴）
 │   ├── ITaskForwardProxy.h  任务状态+future代理
 │   ├── IThreadVisitor.h  线程访问者（做亲和性/优先级定制）
+│   ├── WorkerSnapshot.h  维测快照：WorkerActivity/WorkerSnapshot/WorkerProbe
 
 │   ├── strategies/  8类内置策略实现（调度4/分派3/伸缩1），对外但成套
 │   └── detail/  不对外：MyTask、TPriority、LivedThreadBase、StableThread、VariableThread
@@ -90,7 +91,7 @@ async_workflow_dev/
 ├── tests/  gtest：base_test/threadpool_test/dagflow_test/
 │   coroio_test/coroio_shard_test/coroio_iouring_test/coroio_ioring_test（+async_file_write.hpp测试组合件、smoke.cpp不依赖gtest）
 │   + CMakeLists.txt（gtest依赖探测与测试注册）
-├── examples/  19个示例：<模块>_<主题>.cpp；跨模块的以integration_开头（+CMakeLists.txt）
+├── examples/  20个示例：<模块>_<主题>.cpp；跨模块的以integration_开头（+CMakeLists.txt）
 ├── benchmarks/  google benchmark：<模块>_bench.cpp（+CMakeLists.txt）
 ├── config/  artifact.hpp+configure_file模板+find_package入口模板
 ├── doc/  文档（见下表）
@@ -125,7 +126,7 @@ ctest --test-dir build -C Debug  # 7条：五套单测+原生后端测试(按探
 | --- | --- |
 | `BUILD_TESTING` | CTest总开关（默认ON，由`include(CTest)`引入） |
 | `BUILD_TESTS`/`BUILD_BENCHMARKS` | 是否构建gtest/benchmark目标（默认ON/OFF） |
-| `BUILD_EXAMPLES` | 是否构建19个示例（默认ON） |
+| `BUILD_EXAMPLES` | 是否构建20个示例（默认ON） |
 | `TP_GTEST_SOURCE_DIR`/`TP_BENCHMARK_SOURCE_DIR` | 离线时指定已解压的第三方源码目录，否则自动下载（脚本产物在`external/src/`） |
 | `TP_ENABLE_SPDLOG` | `base/Log.h`用spdlog还是printf回落（默认ON；宏随包导出，两侧必须一致） |
 | `TP_INSTALL_SPDLOG` | 安装时是否随包投递`external/include/spdlog`（默认ON） |
@@ -162,7 +163,7 @@ target_link_libraries(app PRIVATE Tp::coroio)  # 自动级联Tp::threadpool→Tp
 | [doc/DF-DESIGN.md](doc/DF-DESIGN.md) | dagflow：图构建、Wave/Dynamic、超时三策略、运行控制、可视化与监控 |
 | [doc/CI-DESIGN.md](doc/CI-DESIGN.md) | coroio：反应堆模型、协程生命周期铁律、后端接缝、§10三模块集成 |
 | [doc/PACKAGING.md](doc/PACKAGING.md) | 打包部署：布局规则、install/EXPORT、find_package消费、踩坑记录 |
-| [doc/TESTS.md](doc/TESTS.md) | **119个测试用例逐条说明**：每个用例的目的（多数含失败后果）、运行方式、已知覆盖缺口 |
+| [doc/TESTS.md](doc/TESTS.md) | **127个测试用例逐条说明**：每个用例的目的（多数含失败后果）、运行方式、已知覆盖缺口 |
 | [dagflow/README.md](dagflow/README.md) | dagflow模块入口简介 |
 
 ## 代码约定

@@ -1,4 +1,4 @@
-// coroio 后端无关测试：16 例。用例名与目的严格对应 doc/TESTS.md §4（第204-250行）。
+// coroio 后端无关测试：18 例。用例名与目的严格对应 doc/TESTS.md §4。
 // 经典 gtest 宏，无 GTEST_SKIP / EXPECT_THAT / gmock / TEST_P，不提供 main()。
 #include <gtest/gtest.h>
 
@@ -359,6 +359,41 @@ TEST(AsyncSemaphoreTest, BlocksUntilRelease) {
     EXPECT_TRUE(waitDone(second, std::chrono::milliseconds(500)));
 }
 
+TEST(AsyncSemaphoreTest, CrossThreadResumeFrameLifetime) {
+    // 回归 CHANGELOG §1：final_suspend 曾为对称转移，finished 在 await_suspend 内发布，
+    // owner 线程看到后 destroy 帧，恢复线程仍在写返回槽 → heap-use-after-free。
+    // 修复后 final_suspend=suspend_never，帧由恢复线程在 resume() 尾部释放；
+    // owner 不再对已启动帧 destroy。两线程共享信号量各 2 万次压测该窗口。
+    constexpr int kIterations = 20000;
+    coroio::AsyncSemaphore sem(0);
+    std::atomic<int> completed{0};
+
+    // 具名协程体 + 按值捕获指针：避免临时闭包在挂起后悬空。
+    auto body = [](coroio::AsyncSemaphore* s, std::atomic<int>* done, int n) -> coroio::CoroTask<void> {
+        for (int i = 0; i < n; ++i) {
+            co_await s->acquire();
+            done->fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+
+    auto task = body(&sem, &completed, kIterations);
+    task.start();
+
+    std::thread releaser([&] {
+        for (int i = 0; i < kIterations; ++i) {
+            sem.release();
+        }
+    });
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!task.done() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    releaser.join();
+    EXPECT_TRUE(task.done());
+    EXPECT_EQ(completed.load(), kIterations);
+}
+
 // ---------------- AsyncOpTest ----------------
 
 TEST(AsyncOpTest, OffloadsWorkAndResumes) {
@@ -487,6 +522,32 @@ TEST(CoroIoIntegrationTest, WriteFileAsyncRoundtrip) {
 }
 
 // ---------------- CoroIoApiTest ----------------
+
+TEST(CoroIoApiTest, ThreadPoolProviderSubmitWriteDirect) {
+    // 直接走 IAsyncProvider::submitWrite（future 版接口），不经 AsyncWrite awaitable：
+    // 成功返回字节数并回读一致；目录不存在经 future 抛异常。
+    ThreadPoolConfig cfg;
+    cfg.MinThreadCount(1).MaxThreadCount(2);
+    ThreadPool pool(cfg);
+    coroio::ThreadPoolProvider provider(pool);
+
+    const std::string path = uniquePath("submit_write_direct");
+    const std::string payload = "hello submitWrite direct";
+    auto wrote = provider.submitWrite(path, payload);
+    ASSERT_TRUE(wrote.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    EXPECT_EQ(wrote.get(), payload.size());
+
+    std::string readBack;
+    ASSERT_TRUE(readFileBytes(path, readBack));
+    EXPECT_EQ(readBack, payload);
+    std::remove(path.c_str());
+
+    // 不存在的目录：异常经 future 传递而非直接抛出。
+    auto bad = provider.submitWrite("__no_such_dir__/cannot_write.tmp", "x");
+    ASSERT_TRUE(bad.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    EXPECT_THROW(bad.get(), std::exception);
+    pool.Flush();
+}
 
 TEST(CoroIoApiTest, ThreadPoolProviderNativeAsync) {
     ThreadPoolConfig cfg;
